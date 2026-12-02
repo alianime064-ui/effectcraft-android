@@ -1,0 +1,173 @@
+name: Android Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  host-checks:
+    name: Host Tests & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev \
+            libxcursor-dev libxrandr-dev libxi-dev libfontconfig1-dev \
+            libfreetype-dev libgl1-mesa-dev libasound2-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run portable Android crate unit tests
+        run: cargo test -p effectcraft-android
+
+      - name: Run Clippy on Android crate (host target)
+        run: cargo clippy -p effectcraft-android --all-targets -- -D warnings
+
+  android-apk:
+    name: Build arm64-v8a APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK 34 & NDK r27
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" "platforms;android-34" "build-tools;34.0.0"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$SDK/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "NDK=$SDK/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-aarch64
+          cache-targets: "true"
+
+      - name: Install cargo-apk
+        run: cargo install cargo-apk --locked
+
+      - name: Prepare signing keystore
+        env:
+          SIGNING_KEY_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          KS_PATH="$RUNNER_TEMP/release.keystore"
+          if [ -n "$SIGNING_KEY_B64" ] && [ -n "$KEYSTORE_PASS" ]; then
+            echo "$SIGNING_KEY_B64" | base64 -d > "$KS_PATH"
+            echo "CARGO_APK_RELEASE_KEYSTORE=$KS_PATH" >> "$GITHUB_ENV"
+            echo "CARGO_APK_RELEASE_KEYSTORE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
+          else
+            keytool -genkeypair -v \
+              -keystore "$KS_PATH" \
+              -alias effectcraft \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass effectcraft-ci -keypass effectcraft-ci \
+              -dname "CN=EffectCraft CI, O=EffectCraft Open Source, C=US"
+            echo "CARGO_APK_RELEASE_KEYSTORE=$KS_PATH" >> "$GITHUB_ENV"
+            echo "CARGO_APK_RELEASE_KEYSTORE_PASSWORD=effectcraft-ci" >> "$GITHUB_ENV"
+          fi
+
+      - name: Clippy check (aarch64-linux-android)
+        run: |
+          export PATH="$(sh scripts/android/ndk-env.sh):$PATH"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$PWD/scripts/android/ndk-link.sh"
+          cargo clippy --target aarch64-linux-android -p effectcraft-android -- -D warnings
+
+      - name: Build release APK
+        run: |
+          set -o pipefail
+          export PATH="$(sh scripts/android/ndk-env.sh):$PATH"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$PWD/scripts/android/ndk-link.sh"
+          cargo apk build --release -p effectcraft-android
+
+      - name: Verify manifest permissions & apply v2/v3 APK signature
+        env:
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          RAW_APK="target/release/apk/effectcraft-android.apk"
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          PERMS="$("$BUILD_TOOLS/aapt2" dump permissions "$RAW_APK")"
+          echo "$PERMS"
+          if echo "$PERMS" | grep -q "android.permission.INTERNET"; then
+            echo "ERROR: APK unexpectedly contains android.permission.INTERNET" >&2
+            exit 1
+          fi
+
+          mkdir -p dist
+          OUT_APK="dist/effectcraft-android-arm64-v8a.apk"
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" "$RUNNER_TEMP/aligned.apk"
+          if [ -n "$KEY_ALIAS" ]; then
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks "$CARGO_APK_RELEASE_KEYSTORE" \
+              --ks-pass "pass:$CARGO_APK_RELEASE_KEYSTORE_PASSWORD" \
+              --ks-key-alias "$KEY_ALIAS" \
+              --key-pass "pass:${KEY_PASS:-$CARGO_APK_RELEASE_KEYSTORE_PASSWORD}" \
+              --out "$OUT_APK" \
+              "$RUNNER_TEMP/aligned.apk"
+          else
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks "$CARGO_APK_RELEASE_KEYSTORE" \
+              --ks-pass "pass:$CARGO_APK_RELEASE_KEYSTORE_PASSWORD" \
+              --out "$OUT_APK" \
+              "$RUNNER_TEMP/aligned.apk"
+          fi
+          "$BUILD_TOOLS/apksigner" verify --verbose "$OUT_APK"
+          rm -f "$CARGO_APK_RELEASE_KEYSTORE" "$RUNNER_TEMP/aligned.apk"
+
+          (cd dist && sha256sum effectcraft-android-arm64-v8a.apk > effectcraft-android-arm64-v8a.apk.sha256)
+          ls -lh dist/
+
+      - name: Upload APK build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: effectcraft-android-arm64-v8a
+          path: |
+            dist/effectcraft-android-arm64-v8a.apk
+            dist/effectcraft-android-arm64-v8a.apk.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/effectcraft-android-arm64-v8a.apk dist/effectcraft-android-arm64-v8a.apk.sha256 --clobber
+          else
+            gh release create "$TAG" \
+              dist/effectcraft-android-arm64-v8a.apk \
+              dist/effectcraft-android-arm64-v8a.apk.sha256 \
+              --title "EffectCraft for Android $TAG" \
+              --generate-notes
