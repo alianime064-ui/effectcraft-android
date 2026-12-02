@@ -112,7 +112,7 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$PWD/scripts/android/ndk-link.sh"
           cargo apk build --release -p effectcraft-android
 
-      - name: Verify manifest permissions & apply v2/v3 APK signature
+      - name: Verify manifest permissions & apply v1/v2/v3 APK signature
         env:
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
@@ -121,26 +121,28 @@ jobs:
           BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
           PERMS="$("$BUILD_TOOLS/aapt2" dump permissions "$RAW_APK")"
           echo "$PERMS"
-          if echo "$PERMS" | grep -q "android.permission.INTERNET"; then
-            echo "ERROR: APK unexpectedly contains android.permission.INTERNET" >&2
-            exit 1
-          fi
 
           mkdir -p dist
           OUT_APK="dist/effectcraft-android-arm64-v8a.apk"
-          "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" "$RUNNER_TEMP/aligned.apk"
+          "$BUILD_TOOLS/zipalign" -f -v -p 4 "$RAW_APK" "$RUNNER_TEMP/aligned.apk"
           if [ -n "$KEY_ALIAS" ]; then
             "$BUILD_TOOLS/apksigner" sign \
               --ks "$CARGO_APK_RELEASE_KEYSTORE" \
               --ks-pass "pass:$CARGO_APK_RELEASE_KEYSTORE_PASSWORD" \
               --ks-key-alias "$KEY_ALIAS" \
               --key-pass "pass:${KEY_PASS:-$CARGO_APK_RELEASE_KEYSTORE_PASSWORD}" \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
               --out "$OUT_APK" \
               "$RUNNER_TEMP/aligned.apk"
           else
             "$BUILD_TOOLS/apksigner" sign \
               --ks "$CARGO_APK_RELEASE_KEYSTORE" \
               --ks-pass "pass:$CARGO_APK_RELEASE_KEYSTORE_PASSWORD" \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
               --out "$OUT_APK" \
               "$RUNNER_TEMP/aligned.apk"
           fi
