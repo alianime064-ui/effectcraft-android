@@ -23,7 +23,7 @@ eframe = { workspace = true, features = ["default_fonts", "wgpu", "clipboard"] }
 cpal = { workspace = true }
 android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.15"
-jni = "0.21"
+jni = "0.22"
 
 [package.metadata.android]
 package = "org.effectcraft.android"
